@@ -2,6 +2,8 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { ensureCalibrationTodoForTransfer } from '@/domain/transfer'
+import { deployContext, MIGRATION_POLICY } from '@/runtime/deploy'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -15,13 +17,28 @@ export function moduleMeta(key: string): ModuleMeta {
 }
 
 export function filterRows(rows: EntryRow[], filters: Record<string, string>): EntryRow[] {
-  const pairs = Object.entries(filters).filter(([, value]) => value.trim() !== '')
-  if (pairs.length === 0) {
+  // keyword 是跨全部字段的通用检索（旧登记号、书签编号、附注等都能命中）。
+  const keyword = (filters.keyword ?? '').trim().toLowerCase()
+  const pairs = Object.entries(filters).filter(
+    ([field, value]) => field !== 'keyword' && value.trim() !== '',
+  )
+  if (pairs.length === 0 && !keyword) {
     return rows
   }
-  return rows.filter((row) =>
-    pairs.every(([field, value]) => String(row[field] ?? '').includes(value.trim())),
-  )
+  return rows.filter((row) => {
+    const matchedFields = pairs.every(([field, value]) =>
+      String(row[field] ?? '').includes(value.trim()),
+    )
+    if (!matchedFields) return false
+    if (keyword) {
+      const haystack = Object.values(row)
+        .map((value) => String(value ?? ''))
+        .join(' ')
+        .toLowerCase()
+      if (!haystack.includes(keyword)) return false
+    }
+    return true
+  })
 }
 
 export function listEntries(key: string, filters: Record<string, string> = {}): PageResult {
@@ -30,6 +47,10 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
 }
 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
+  // 迁移边界：根旧地址不再受理样品流转新交接，统一引导到 /monitoring/。
+  if (key === 'transfer' && deployContext().scope === 'legacy') {
+    return { ok: false, message: MIGRATION_POLICY.blockMessage }
+  }
   const meta = moduleMeta(key)
   const missing = domainFor(key).validate(values)
   if (missing.length) {
@@ -50,6 +71,11 @@ export function createEntry(key: string, values: Record<string, string>): Action
 
 export function runAction(key: string, id: number, action: string): ActionResult {
   const meta = moduleMeta(key)
+  // 迁移边界：根旧地址上的样品流转动作（含迁移前遗留交接的提交）一律不在旧台账受理，
+  // 由页面给出明确的边界提示并携带原编号转入 /monitoring/ 生产地址。
+  if (key === 'transfer' && deployContext().scope === 'legacy') {
+    return { ok: false, message: MIGRATION_POLICY.blockMessage }
+  }
   const target = domainFor(key).actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
@@ -76,7 +102,27 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+
+  // 样品流转受理/提交 → 按原编号幂等落地一条标样核查待办。
+  // 旧页与生产新地址办理同一原样品、或重复点击时，都归并到同一条核查记录。
+  let linkNote: string | undefined
+  let linkedCalibrationId: number | undefined
+  if (key === 'transfer' && (action === '登记流转' || action === '提交确认')) {
+    const link = ensureCalibrationTodoForTransfer(updated)
+    linkedCalibrationId = link.cal.id
+    const code = String(updated['样品编号'] ?? '')
+    const receiver = String(updated['接收单位'] ?? '')
+    linkNote = link.created
+      ? `送样结果已落到标样核查待办 #${link.cal.id}：标样编号按原编号「${code}」登记，核查来源为样品流转交接（接收单位：${receiver || '未登记'}），接收员可按原编号完成核查`
+      : `原编号「${code}」的标样核查待办 #${link.cal.id} 已存在，已按原编号归并，本次未重复受理/重复生成核查`
+  }
+
+  return {
+    ok: true,
+    message: `${meta.entity}已${action}，当前状态「${target}」`,
+    linkNote,
+    linkedCalibrationId,
+  }
 }
 
 export function resetModule(key: string): PageResult {

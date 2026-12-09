@@ -31,6 +31,10 @@ export type PageResult = {
 export type ActionResult = {
   ok: boolean
   message: string
+  /** 跨模块联动结果说明，例如样品流转受理后生成的标样核查待办 */
+  linkNote?: string
+  /** 联动生成/归并的标样核查记录 id */
+  linkedCalibrationId?: number
 }
 
 export type OverviewResult = {

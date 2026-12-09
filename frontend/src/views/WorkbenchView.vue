@@ -1,5 +1,39 @@
 <template>
-  <section class="page" :data-module="meta.key">
+  <section class="page" :data-module="meta.key" :data-deploy-scope="deploy.scope">
+    <!-- 迁移边界冲突：根旧地址提交迁移前遗留交接时，明确告知政策并携带原编号转生产 -->
+    <div
+      v-if="migrationConflict"
+      class="migration-notice"
+      data-testid="migration-boundary-notice"
+      role="alert"
+    >
+      <div class="migration-notice-head">
+        <strong>{{ MIGRATION_POLICY.title }}</strong>
+        <button
+          class="link migration-close"
+          data-testid="dismiss-migration-notice"
+          type="button"
+          @click="migrationConflict = null"
+        >
+          关闭提示
+        </button>
+      </div>
+      <p class="migration-notice-body">{{ MIGRATION_POLICY.detail }}</p>
+      <p v-if="migrationConflict.code" class="migration-code-line">
+        本次冲突涉及的原样品编号：<code data-testid="migration-code">{{ migrationConflict.code }}</code>
+      </p>
+      <div class="migration-actions">
+        <a
+          class="btn primary migration-handoff"
+          data-testid="handoff-production"
+          :href="productionTransferUrl(migrationConflict.code || undefined)"
+        >
+          携带原编号到 /monitoring/ 生产地址继续办理
+        </a>
+        <span class="migration-hint">历史台账仍可在本页用编号查询，不会因迁移丢失。</span>
+      </div>
+    </div>
+
     <header class="page-head">
       <div>
         <h2>{{ meta.name }}</h2>
@@ -63,6 +97,14 @@
         <span>{{ field }}</span>
         <input v-model="filters[field]" :data-testid="`filter-${field}`" :placeholder="`按${field}检索`" />
       </label>
+      <label class="filter-item filter-keyword">
+        <span>关键词（登记号/全字段）</span>
+        <input
+          v-model="keyword"
+          data-testid="filter-keyword"
+          placeholder="如旧登记号 TRAN-0001、BX-162"
+        />
+      </label>
       <button class="btn" data-testid="query" type="submit">查询</button>
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
@@ -125,7 +167,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
 import {
   createEntry,
@@ -136,6 +179,11 @@ import {
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
 import { allRows } from '@/data/local-store'
+import {
+  deployContext,
+  productionTransferUrl,
+  MIGRATION_POLICY,
+} from '@/runtime/deploy'
 
 // 跨模块消费者
 import { getWaterRecordsForStation, getAirRecordsForStation, getNoiseRecordsForStation, getPatrolPathsForStation, getAlertSummaryForStation, getDevicesForStation } from '@/domain/station'
@@ -145,7 +193,7 @@ import { checkAirAndAlert } from '@/domain/air'
 import { createAuditForLabReport } from '@/domain/lab'
 import { checkCalibrationAndAlert, updateDeviceOnCalibration } from '@/domain/calibration'
 import { sectionMonitoringSnapshot } from '@/domain/flow'
-import { buildSampleTrace, suggestCalibrationForSample } from '@/domain/transfer'
+import { buildSampleTrace } from '@/domain/transfer'
 import { createHandoverTodoForOverdueDevice } from '@/domain/device'
 import { createHandoverOnAlertConfirm } from '@/domain/alert'
 import { createAuditOnMonthlyConfirm } from '@/domain/monthly'
@@ -155,17 +203,30 @@ import { planktonEcologicalIndicator } from '@/domain/plankton'
 import { sedimentFlowJointTrend } from '@/domain/sediment'
 
 const props = defineProps<{ moduleKey: string }>()
+const route = useRoute()
+const deploy = deployContext()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const sideEffectNote = ref('')
-const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
+
+// 旧页交接链接 /monitoring/transfer?sample=BX-162 落地后，自动按首个字段（样品编号）检索原编号。
+const initialFilters: Record<string, string> = {}
+const querySample = typeof route.query.sample === 'string' ? route.query.sample.trim() : ''
+if (querySample && filterFields.length > 0) {
+  initialFilters[filterFields[0]] = querySample
+}
+const filters = ref<Record<string, string>>(initialFilters)
+const keyword = ref('')
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossPanel = ref(false)
+
+// 迁移边界冲突提示：根旧地址尝试受理样品流转时填充。
+const migrationConflict = ref<{ code: string; action: string } | null>(null)
 
 // 跨模块关联
 const hasCrossModules = computed(() => {
@@ -304,6 +365,7 @@ const statusSummary = computed(() =>
 
 function resetFilters() {
   filters.value = {}
+  keyword.value = ''
   void reload()
 }
 
@@ -323,11 +385,29 @@ function openCreate() {
 }
 
 async function submitCreate() {
+  // 迁移边界：根旧地址上的样品流转登记（含迁移前已打开、刚提交的遗留交接）
+  // 不在旧页受理，给出明确政策并把原编号带到生产地址。
+  if (props.moduleKey === 'transfer' && deploy.scope === 'legacy') {
+    const code = String(createValues.value[meta.fields[0]] ?? '').trim()
+    migrationConflict.value = { code, action: '登记样品流转' }
+    showCreate.value = false
+    return
+  }
   creating.value = true
   errorMessage.value = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
-    if (!result.ok) throw new Error(result.message)
+    if (!result.ok) {
+      if (props.moduleKey === 'transfer' && deploy.scope === 'legacy') {
+        migrationConflict.value = {
+          code: String(createValues.value[meta.fields[0]] ?? '').trim(),
+          action: '登记样品流转',
+        }
+        showCreate.value = false
+        return
+      }
+      throw new Error(result.message)
+    }
     showCreate.value = false
     await reload()
   } catch (error) {
@@ -340,13 +420,26 @@ async function submitCreate() {
 async function runActionWithSideEffect(action: string, row: EntryRow) {
   errorMessage.value = ''
   sideEffectNote.value = ''
+
+  // 迁移边界冲突：旧打开页对 BX-162 等原交接提交动作时，不在根地址受理，
+  // 弹出统一的边界说明与「携带原编号去 /monitoring/」交接入口。
+  if (props.moduleKey === 'transfer' && deploy.scope === 'legacy') {
+    migrationConflict.value = { code: String(row['样品编号'] ?? ''), action }
+    return
+  }
+
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
 
-    // 执行跨模块副作用
+    // 服务层已完成 transfer→calibration 的幂等联动，优先展示联动回执。
+    const notes: string[] = []
+    if (result.linkNote) notes.push(result.linkNote)
+
+    // 执行其余跨模块副作用
     const note = applyCrossModuleSideEffect(action, row)
-    if (note) sideEffectNote.value = note
+    if (note) notes.push(note)
+    sideEffectNote.value = notes.join('；')
 
     await reload()
     if (showCrossPanel.value) buildCrossPanelData()
@@ -402,12 +495,8 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
     if (todo) notes.push(`已生成交班待办 #${todo.id}`)
   }
 
-  // 样品流转确认 → 生成标样核查建议
-  if (props.moduleKey === 'transfer' && action === '提交确认') {
-    const sampleCode = String(row['样品编号'] || '')
-    const cal = suggestCalibrationForSample(sampleCode)
-    if (cal) notes.push(`建议标样核查 #${cal.id}`)
-  }
+  // 样品流转受理/提交 → 标样核查待办由 local-service.runAction 统一幂等生成，
+  // 并通过 ActionResult.linkNote 回执到页面，这里不再重复触发。
 
   // 设备确认 → 检测过期生成交班
   if (props.moduleKey === 'device' && action === '提交确认') {
@@ -436,7 +525,7 @@ async function reload() {
   const current = ++requestNumber
   errorMessage.value = ''
   try {
-    const payload = await listEntries(meta.key, filters.value)
+    const payload = await listEntries(meta.key, { ...filters.value, keyword: keyword.value })
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
@@ -446,9 +535,22 @@ async function reload() {
   }
 }
 
+// 旧标签页 / 生产新地址是两个独立文档：另一页写入同一台账后自动刷新本页列表，
+// 便于迁移期间多经办、多标签页看到同一份台账。
+function onLedgerStorageChange() {
+  void reload()
+}
+
 watch(showCrossPanel, (val) => {
   if (val) buildCrossPanelData()
 })
 
-onMounted(reload)
+onMounted(() => {
+  window.addEventListener('storage', onLedgerStorageChange)
+  void reload()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('storage', onLedgerStorageChange)
+})
 </script>
